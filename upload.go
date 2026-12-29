@@ -1,6 +1,8 @@
 package aetherupload
 
 import (
+	"errors"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -24,17 +26,36 @@ type uploadResult struct {
 	SavedPath string `json:"savedPath"`
 }
 
-func parseRequestForm(r *http.Request) url.Values {
+const (
+	preprocessBodyLimit   int64 = 1 << 20 // 1 MiB is plenty for tiny form fields
+	saveChunkBodyOverhead int64 = 1 << 20 // multipart boundaries + form fields
+	multipartMemoryLimit  int64 = 4 << 20 // file parts above this spill to temp files
+)
+
+// readForm parses the request form after capping the body so a hostile client
+// cannot make the server buffer or spool unbounded data. The bool is true when
+// the body exceeded the limit.
+func (s *Service) readForm(w http.ResponseWriter, r *http.Request, limit int64) (url.Values, bool) {
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+	}
 	ct := r.Header.Get("Content-Type")
+	var err error
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		_ = r.ParseMultipartForm(32 << 20)
+		err = r.ParseMultipartForm(multipartMemoryLimit)
 	} else {
-		_ = r.ParseForm()
+		err = r.ParseForm()
+	}
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return url.Values{}, true
+		}
 	}
 	if r.Form == nil {
-		return url.Values{}
+		return url.Values{}, false
 	}
-	return r.Form
+	return r.Form, false
 }
 
 func formValue(vals url.Values, key, def string) string {
@@ -47,11 +68,18 @@ func formValue(vals url.Values, key, def string) string {
 // Preprocess handles the preprocess endpoint (validation, instant completion
 // check, creation of the empty .part file and the header).
 func (s *Service) Preprocess(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, s.doPreprocess(r))
+	writeJSON(w, s.doPreprocessWith(w, r))
 }
 
 func (s *Service) doPreprocess(r *http.Request) preprocessResult {
-	vals := parseRequestForm(r)
+	return s.doPreprocessWith(nil, r)
+}
+
+func (s *Service) doPreprocessWith(w http.ResponseWriter, r *http.Request) preprocessResult {
+	vals, tooLarge := s.readForm(w, r, preprocessBodyLimit)
+	if tooLarge {
+		return preprocessResult{Error: translate("en", "invalid_resource_params")}
+	}
 	locale := formValue(vals, "locale", "en")
 	res := preprocessResult{Error: 0}
 
@@ -128,11 +156,22 @@ func (s *Service) doPreprocess(r *http.Request) preprocessResult {
 
 // SaveChunk handles the uploading endpoint (one chunk per request).
 func (s *Service) SaveChunk(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, s.doSaveChunk(r))
+	writeJSON(w, s.doSaveChunkWith(w, r))
 }
 
 func (s *Service) doSaveChunk(r *http.Request) uploadResult {
-	vals := parseRequestForm(r)
+	return s.doSaveChunkWith(nil, r)
+}
+
+func (s *Service) doSaveChunkWith(w http.ResponseWriter, r *http.Request) uploadResult {
+	limit := s.cfg.ChunkSize + saveChunkBodyOverhead
+	if limit < s.cfg.ChunkSize {
+		limit = math.MaxInt64
+	}
+	vals, tooLarge := s.readForm(w, r, limit)
+	if tooLarge {
+		return uploadResult{Error: translate("en", "upload_error")}
+	}
 	locale := formValue(vals, "locale", "en")
 	res := uploadResult{Error: 0, SavedPath: ""}
 
@@ -172,9 +211,9 @@ func (s *Service) doSaveChunk(r *http.Request) uploadResult {
 		res.Error = translate(locale, "invalid_resource_params")
 		return res
 	}
-	chunkIndex, _ := strconv.Atoi(chunkIndexRaw)
-	chunkTotalCount, _ := strconv.Atoi(chunkTotal)
-	if chunkIndex < 1 || chunkTotalCount < 1 || chunkTotalCount > 10000 {
+	chunkIndex, indexErr := strconv.Atoi(chunkIndexRaw)
+	chunkTotalCount, totalErr := strconv.Atoi(chunkTotal)
+	if indexErr != nil || totalErr != nil || chunkIndex < 1 || chunkTotalCount < 1 || chunkTotalCount > 10000 {
 		res.Error = translate(locale, "invalid_resource_params")
 		return res
 	}
@@ -206,6 +245,11 @@ func (s *Service) doSaveChunk(r *http.Request) uploadResult {
 	if !phpEmpty(resourceHash) && !IsSafePathComponent(resourceHash, false, 64) {
 		return fail(errInvalidOperation)
 	}
+
+	// Serialize all state changes for one temp upload: concurrent duplicate
+	// chunks or interleaved indexes would otherwise corrupt the .part file.
+	unlock := s.lockTemp(resourceTempBaseName)
+	defer unlock()
 
 	partial = newPartialResource(g, resourceTempBaseName, resourceExt, groupSubDir)
 
@@ -299,8 +343,11 @@ func (s *Service) doSaveChunk(r *http.Request) uploadResult {
 
 		savedPath := EncodeSavedPath(group, groupSubDir, completeName)
 
+		// Always index by the server-computed md5: in lax mode the client hash
+		// was never verified, so trusting it would let a caller bind another
+		// file's hash to this content (instant-upload poisoning).
 		if g.instantCompletion && !phpEmpty(resourceHash) && s.cfg.Redis != nil {
-			key, keyErr := RedisSavedPathGetKey(group, resourceHash)
+			key, keyErr := RedisSavedPathGetKey(group, actualHash)
 			if keyErr != nil {
 				return fail(keyErr)
 			}

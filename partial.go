@@ -74,16 +74,6 @@ func (p *PartialResource) createGroupSubDir() bool {
 	return true
 }
 
-// AppendFile appends a chunk file's bytes to the .part file.
-func (p *PartialResource) AppendFile(chunkPath string) error {
-	src, err := os.Open(chunkPath)
-	if err != nil {
-		return errUploadError
-	}
-	defer src.Close()
-	return p.AppendReader(src)
-}
-
 // AppendReader appends bytes from r to the .part file.
 func (p *PartialResource) AppendReader(r io.Reader) error {
 	target, err := os.OpenFile(p.RealPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0644)
@@ -93,14 +83,6 @@ func (p *PartialResource) AppendReader(r io.Reader) error {
 	defer target.Close()
 	if _, err := io.Copy(target, r); err != nil {
 		return errWriteResourceFail
-	}
-	return nil
-}
-
-// Delete removes the .part file.
-func (p *PartialResource) Delete() error {
-	if err := os.Remove(p.RealPath); err != nil {
-		return errDeleteResourceFail
 	}
 	return nil
 }
@@ -152,8 +134,9 @@ func (p *PartialResource) CheckSize() error {
 	return p.FilterBySize(size)
 }
 
-// CheckMimeType detects the file MIME type and requires its mapped extension
-// to pass the extension filters.
+// CheckMimeType detects the file MIME type, requires its mapped extension to
+// pass the extension filters, and verifies the detected type matches the
+// declared extension (same-MIME aliases such as jpg/jpeg match naturally).
 func (p *PartialResource) CheckMimeType() error {
 	mimeType, err := detectMimeFile(p.RealPath)
 	if err != nil || mimeType == "" {
@@ -163,7 +146,14 @@ func (p *PartialResource) CheckMimeType() error {
 	if !ok {
 		return errMissingMimetype
 	}
-	return p.FilterByExtension(ext)
+	if err := p.FilterByExtension(ext); err != nil {
+		return err
+	}
+	declaredExt := strings.ToLower(ExtensionOf(p.TempName))
+	if declaredExt == "" || MimeFromExtension(declaredExt, p.g.extraMime) != mimeType {
+		return errInvalidResourceType
+	}
+	return nil
 }
 
 // Exists reports whether the .part file exists.
@@ -186,10 +176,7 @@ func (p *PartialResource) CalculateHash() (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (p *PartialResource) GetPath() string                    { return p.Path }
-func (p *PartialResource) GetRealPath() string                { return p.RealPath }
-func (p *PartialResource) GetGroupSubDirPath() string         { return p.resourcePath("") }
-func (p *PartialResource) GetCompletePath(name string) string { return p.resourcePath(name) }
+func (p *PartialResource) GetGroupSubDirPath() string { return p.resourcePath("") }
 
 func (p *PartialResource) resourcePath(name string) string {
 	parts := []string{p.g.basePath, p.g.rootDir, p.GroupDir, p.GroupSubDir}

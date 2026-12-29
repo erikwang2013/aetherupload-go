@@ -2,7 +2,7 @@
 
 [中文](README.md) · [English](README.en.md)
 
-**当前版本：v1.0.0**（以 [Releases](https://github.com/erikwang2013/aetherupload-go/releases) 为准）
+**当前版本：v1.0.1**（以 [Releases](https://github.com/erikwang2013/aetherupload-go/releases) 为准）
 
 > Go 语言编写的大文件分块上传库 —— [aetherupload-webman](https://github.com/erikwang2013/aetherupload-webman) 的 Go 移植。
 > 纯标准库实现，零第三方依赖 · Go 1.24
@@ -175,8 +175,8 @@ location /internal-aetherupload/ {
 
 `Config.Redis` 实现 `aetherupload.Redis` 接口即可；库内置：
 
-- `NewMemoryRedis()` —— 进程内实现，测试 / 单进程可用。
-- `NewRedisClient(addr, password, db)` —— 纯标准库 RESP2 客户端，支持 `GET / SETEX / DEL / EXISTS / KEYS / HGET / HEXISTS / HDEL`。
+- `NewMemoryRedis()` —— 进程内实现，测试 / 单进程可用（写入时定期清理过期键）。
+- `NewRedisClient(addr, password, db)` —— 纯标准库 RESP2 客户端，支持 `GET / SETEX / DEL / EXISTS / KEYS / HGET / HEXISTS / HDEL`；复用单条连接（断线自动重连一次，命令在客户端内串行），并实现 `RedisScanner`（`SCAN` 分批）供 `BuildRedisHashes` 使用。
 
 记录布局与原插件一致：每条记录独立 key `aetherupload:resource:<group>_<hash>`（各自 TTL），读取时回退旧版单 hash `aetherupload_resource`；`BuildRedisHashes` 会清除两种布局后按磁盘现状重建。`Redis` 为 nil 时秒传静默跳过，其余功能不受影响。
 
@@ -249,12 +249,22 @@ go run ./cmd/aetherupload -config config.example.json -base /var/www/app publish
 ## 安全边界
 
 - 客户端可控的路径分量（`group_subdir` / `resource_temp_basename` / `resource_ext` / `resource_hash`）按白名单正则校验并限制 64 字节；`_` 不允许出现在分组名与子目录中（三段式 `savedPath` 以 `_` 分隔）。
+- 请求体大小上限：`preprocess` 为 1 MiB，`uploading` 为 `chunk_size + 1 MiB`；超限直接拒绝，不会先完整解析/落临时文件。
 - `savedPath` 解码校验三段均无路径穿越；`display` / `download` 的 `uri` 含 CRLF 等非法字符直接 404。
 - 上传过程中增量校验大小（每块追加前检查 `已写入 + 本块`），避免超限文件写满磁盘。
-- 最后一块复核 MIME 类型（`mime` 映射按原插件表，另支持 `extra_mime_types`）；白名单为空时仍硬拒可执行后缀（`php/phtml/jsp/asp/cgi/sh/...`）。
+- 最后一块复核 MIME 类型（`mime` 映射按原插件表，另支持 `extra_mime_types`），并要求检测类型与声明扩展名一致（同 MIME 别名如 jpg/jpeg 兼容）；白名单为空时仍硬拒可执行后缀（`php/phtml/jsp/asp/cgi/sh/...`）。
+- 秒传索引在宽松模式（`lax_mode`）下也始终使用服务端计算出的 md5 建键，不信任客户端提交的 `resource_hash`。
 - `download` 的重命名经控制字符与引号/斜杠消毒，杜绝响应头注入。
-- 分块总数上限 10000；无效/跳号分块只报错不清理进度，校验失败则清理 .part 与 header。
+- 分块总数上限 10000；同一临时文件的分块处理按临时名加锁串行执行；无效/跳号分块只报错不清理进度，校验失败则清理 .part 与 header。
 - `X-Content-Type-Options: nosniff` 全量返回。
+
+### 部署建议
+
+`preprocess` 每次请求都会创建一个空的 `.part` 与 `_header` 文件，库本身不内置配额。公网部署请通过 `MiddlewarePreprocess` 接入鉴权或限流中间件，并定时运行 `CleanUpDirectory`（如每日 cron）回收孤儿临时文件：
+
+```go
+svcCfg.MiddlewarePreprocess = []aetherupload.Middleware{rateLimit} // 你的限流/鉴权中间件
+```
 
 ## 项目结构
 
@@ -267,7 +277,7 @@ aetherupload-go/
 ├── partial.go / header.go / resource.go   分块、断点 header、成品对象
 ├── saved_path.go / util.go        三段式路径编解码与工具
 ├── mime_types.go / detect_mime.go  MIME 映射与文件类型识别
-├── storage.go / s3.go / sigv4.go  本地与 S3 存储驱动、SigV4 签名
+├── storage.go / s3.go / s3_storage.go / sigv4.go  本地与 S3 存储驱动、SigV4 签名
 ├── redis.go / redis_saved_path.go / redis_resp.go   秒传索引、内存 Redis、RESP 客户端
 ├── console.go / assets.go         groups/build/clean/publish 与内嵌前端资源
 ├── http.go                        Handler / Mount 与中间件

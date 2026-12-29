@@ -2,7 +2,7 @@
 
 [中文](README.md) · [English](README.en.md)
 
-**Current version: v1.0.0** (authoritative: [Releases](https://github.com/erikwang2013/aetherupload-go/releases))
+**Current version: v1.0.1** (authoritative: [Releases](https://github.com/erikwang2013/aetherupload-go/releases))
 
 > Chunked large-file upload library written in Go — a Go port of [aetherupload-webman](https://github.com/erikwang2013/aetherupload-webman).
 > Standard library only, zero third-party dependencies · Go 1.24
@@ -175,8 +175,8 @@ Include `<script src="/vendor/aetherupload/js/aetherupload-all.js"></script>` in
 
 Implement the `aetherupload.Redis` interface for `Config.Redis`; built in:
 
-- `NewMemoryRedis()` — in-process implementation for tests / single-process use.
-- `NewRedisClient(addr, password, db)` — standard-library-only RESP2 client supporting `GET / SETEX / DEL / EXISTS / KEYS / HGET / HEXISTS / HDEL`.
+- `NewMemoryRedis()` — in-process implementation for tests / single-process use (sweeps expired keys periodically on writes).
+- `NewRedisClient(addr, password, db)` — standard-library-only RESP2 client supporting `GET / SETEX / DEL / EXISTS / KEYS / HGET / HEXISTS / HDEL`; reuses one connection (reconnects once on a broken connection, commands are serialized) and implements `RedisScanner` (`SCAN` batches) for `BuildRedisHashes`.
 
 The record layout matches the original plugin: each record has its own key `aetherupload:resource:<group>_<hash>` (with its own TTL), reads fall back to the legacy single hash `aetherupload_resource`, and `BuildRedisHashes` clears both layouts before rebuilding from disk. When `Redis` is nil, instant completion is silently skipped and everything else keeps working.
 
@@ -249,12 +249,22 @@ go run ./cmd/aetherupload -config config.example.json -base /var/www/app publish
 ## Security boundaries
 
 - Client-controlled path components (`group_subdir` / `resource_temp_basename` / `resource_ext` / `resource_hash`) are checked against a whitelist regex and capped at 64 bytes; `_` is not allowed in group names or subdirectories (the three-part `savedPath` is split on `_`).
+- Request body limits: 1 MiB for `preprocess` and `chunk_size + 1 MiB` for `uploading`; oversized bodies are rejected before parsing or spooling temp files.
 - `savedPath` decoding validates all three parts against traversal; `display` / `download` return 404 when `uri` contains CRLF or other illegal characters.
 - Size is enforced incrementally during upload (before each chunk is appended, `written + this chunk` is checked) so oversized files cannot fill the disk.
-- The final chunk re-checks the MIME type (mapping from the original plugin plus `extra_mime_types`); even with an empty whitelist, executable extensions (`php/phtml/jsp/asp/cgi/sh/...`) are hard-rejected.
+- The final chunk re-checks the MIME type (mapping from the original plugin plus `extra_mime_types`) and requires the detected type to match the declared extension (same-MIME aliases such as jpg/jpeg pass); even with an empty whitelist, executable extensions (`php/phtml/jsp/asp/cgi/sh/...`) are hard-rejected.
+- The instant-completion index always uses the server-computed md5 as its key, even in lax mode (`lax_mode`); a client-supplied `resource_hash` is never trusted for indexing.
 - `download` renames are sanitized for control characters, quotes and slashes, preventing response-header injection.
-- Total chunk count is capped at 10000; invalid or gapped chunks report an error without clearing progress, while verification failures clean up the `.part` file and header.
+- Total chunk count is capped at 10000; chunks for the same temp upload are serialized by a per-name lock; invalid or gapped chunks report an error without clearing progress, while verification failures clean up the `.part` file and header.
 - `X-Content-Type-Options: nosniff` is returned on every response.
+
+### Deployment notes
+
+Every `preprocess` request creates one empty `.part` file and one `_header` file, and the library has no built-in quota. For public deployments, add auth or rate-limiting through `MiddlewarePreprocess` and run `CleanUpDirectory` on a schedule (e.g. daily cron) to remove orphaned temp files:
+
+```go
+svcCfg.MiddlewarePreprocess = []aetherupload.Middleware{rateLimit} // your rate-limit/auth middleware
+```
 
 ## Project layout
 
@@ -267,7 +277,7 @@ aetherupload-go/
 ├── partial.go / header.go / resource.go   partial file, header, completed resource
 ├── saved_path.go / util.go        three-part path codec and helpers
 ├── mime_types.go / detect_mime.go MIME mapping and file type detection
-├── storage.go / s3.go / sigv4.go  local and S3 storage drivers, SigV4 signing
+├── storage.go / s3.go / s3_storage.go / sigv4.go  local and S3 storage drivers, SigV4 signing
 ├── redis.go / redis_saved_path.go / redis_resp.go   instant index, memory Redis, RESP client
 ├── console.go / assets.go         groups/build/clean/publish and embedded assets
 ├── http.go                        Handler / Mount and middleware

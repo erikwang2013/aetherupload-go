@@ -14,13 +14,21 @@ import (
 var assetsFS embed.FS
 
 // AssetHandler serves the embedded front-end assets. Mount it at
-// /vendor/aetherupload/js/ (the JS defaults already point there).
+// /vendor/aetherupload/js/ (the JS defaults already point there). Directory
+// paths return 404 so the asset list is not enumerable.
 func AssetHandler() http.Handler {
 	sub, err := fs.Sub(assetsFS, "assets/js")
 	if err != nil {
 		return http.NotFoundHandler()
 	}
-	return http.StripPrefix("/vendor/aetherupload/js/", http.FileServer(http.FS(sub)))
+	files := http.FileServer(http.FS(sub))
+	return http.StripPrefix("/vendor/aetherupload/js/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "" || strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		files.ServeHTTP(w, r)
+	}))
 }
 
 // Publish copies the embedded front-end assets into

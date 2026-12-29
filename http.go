@@ -2,7 +2,9 @@ package aetherupload
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 )
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -20,7 +22,14 @@ func (s *Service) withMiddleware(h http.Handler, mws []Middleware) http.Handler 
 }
 
 // Mount registers the four routes on a net/http ServeMux (Go 1.22+ patterns).
-func (s *Service) Mount(mux *http.ServeMux) {
+// It returns an error instead of panicking when the configured routes are
+// invalid or collide.
+func (s *Service) Mount(mux *http.ServeMux) error {
+	if err := validateRoutes([4]string{
+		s.cfg.RoutePreprocess, s.cfg.RouteUploading, s.cfg.RouteDisplay, s.cfg.RouteDownload,
+	}); err != nil {
+		return err
+	}
 	mux.Handle("POST "+s.cfg.RoutePreprocess,
 		s.withMiddleware(http.HandlerFunc(s.Preprocess), s.cfg.MiddlewarePreprocess))
 	mux.Handle("POST "+s.cfg.RouteUploading,
@@ -37,13 +46,37 @@ func (s *Service) Mount(mux *http.ServeMux) {
 		s.withMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			s.Download(w, r, r.PathValue("uri"), "")
 		}), s.cfg.MiddlewareDownload))
+	return nil
+}
+
+var routeNames = [4]string{"route_preprocess", "route_uploading", "route_display", "route_download"}
+
+func validateRoutes(routes [4]string) error {
+	seen := make(map[string]string, len(routes))
+	for i, route := range routes {
+		if route == "" || route == "/" || !strings.HasPrefix(route, "/") ||
+			strings.ContainsAny(route, "{} \t\r\n") {
+			return fmt.Errorf("invalid %s %q", routeNames[i], route)
+		}
+		if prev, ok := seen[route]; ok {
+			return fmt.Errorf("%s conflicts with %s (%q)", routeNames[i], prev, route)
+		}
+		seen[route] = routeNames[i]
+	}
+	return nil
 }
 
 // Handler returns a self-contained http.Handler dispatching the four routes,
 // suitable for any router that accepts a standard library handler (chi,
-// gin.WrapH, echo.WrapHandler, ...).
+// gin.WrapH, echo.WrapHandler, ...). If the configured routes are invalid the
+// returned handler responds 500 with the configuration error.
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
-	s.Mount(mux)
+	if err := s.Mount(mux); err != nil {
+		msg := "aetherupload: " + err.Error()
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, msg, http.StatusInternalServerError)
+		})
+	}
 	return mux
 }

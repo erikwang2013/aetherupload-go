@@ -119,7 +119,7 @@ func testS3Config() S3Config {
 	}
 }
 
-func mustS3Client(t *testing.T, cfg S3Config, hc *http.Client) *S3Client {
+func mustS3Client(t *testing.T, cfg S3Config, hc *http.Client) *s3Client {
 	t.Helper()
 	c, err := newS3Client(cfg, hc)
 	if err != nil {

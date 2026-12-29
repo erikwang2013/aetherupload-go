@@ -21,6 +21,14 @@ type Redis interface {
 	HDel(key string, fields ...string) error
 }
 
+// RedisScanner is an optional interface for Redis clients that support
+// cursor-based iteration (SCAN). When implemented, bulk cleanup avoids the
+// blocking KEYS command. ScanEach must hand matching keys to fn in batches
+// (count is a hint) and stop if fn returns an error.
+type RedisScanner interface {
+	ScanEach(match string, count int, fn func(keys []string) error) error
+}
+
 const (
 	// RedisKeyPrefix is the key prefix for per-record saved paths.
 	RedisKeyPrefix = "aetherupload:resource:"
@@ -28,13 +36,18 @@ const (
 	LegacyRedisHashKey = "aetherupload_resource"
 	// DefaultRedisExpireSeconds is the default 7-day TTL.
 	DefaultRedisExpireSeconds = 604800
+
+	memoryRedisSweepEvery    = 256
+	memoryRedisSweepInterval = time.Minute
 )
 
 // MemoryRedis is an in-process Redis stand-in (tests, single-process hosts).
 type MemoryRedis struct {
-	mu      sync.Mutex
-	strings map[string]memRedisEntry
-	hashes  map[string]map[string]string
+	mu        sync.Mutex
+	strings   map[string]memRedisEntry
+	hashes    map[string]map[string]string
+	writes    int
+	lastSweep time.Time
 }
 
 type memRedisEntry struct {
@@ -83,7 +96,24 @@ func (m *MemoryRedis) SetEX(key string, ttlSeconds int, value string) error {
 		expiresAt: time.Now().Add(time.Duration(ttlSeconds) * time.Second),
 		ttl:       ttlSeconds,
 	}
+	m.writes++
+	if m.writes >= memoryRedisSweepEvery || time.Since(m.lastSweep) >= memoryRedisSweepInterval {
+		m.sweepLocked()
+		m.writes = 0
+		m.lastSweep = time.Now()
+	}
 	return nil
+}
+
+// sweepLocked drops expired string keys so entries that are never read again
+// do not accumulate in a long-running process.
+func (m *MemoryRedis) sweepLocked() {
+	now := time.Now()
+	for key, e := range m.strings {
+		if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+			delete(m.strings, key)
+		}
+	}
 }
 
 func (m *MemoryRedis) Del(keys ...string) error {
@@ -124,6 +154,27 @@ func (m *MemoryRedis) Keys(pattern string) ([]string, error) {
 	return out, nil
 }
 
+// ScanEach implements RedisScanner for MemoryRedis.
+func (m *MemoryRedis) ScanEach(match string, count int, fn func(keys []string) error) error {
+	keys, err := m.Keys(match)
+	if err != nil {
+		return err
+	}
+	if count <= 0 {
+		count = 500
+	}
+	for i := 0; i < len(keys); i += count {
+		end := i + count
+		if end > len(keys) {
+			end = len(keys)
+		}
+		if err := fn(keys[i:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *MemoryRedis) HGet(key, field string) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -154,27 +205,6 @@ func (m *MemoryRedis) HDel(key string, fields ...string) error {
 		delete(m.hashes, key)
 	}
 	return nil
-}
-
-// SetHashField seeds a hash field (test helper for the legacy layout).
-func (m *MemoryRedis) SetHashField(key, field, value string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.hashes[key] == nil {
-		m.hashes[key] = make(map[string]string)
-	}
-	m.hashes[key][field] = value
-}
-
-// TTL returns the configured TTL of a string key (test helper).
-func (m *MemoryRedis) TTL(key string) (int, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	e, ok := m.liveEntry(key)
-	if !ok {
-		return 0, false
-	}
-	return e.ttl, true
 }
 
 func redisGlobMatch(pattern, s string) bool {

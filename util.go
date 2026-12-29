@@ -3,8 +3,10 @@ package aetherupload
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"math"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -92,29 +94,39 @@ func containsString(list []string, v string) bool {
 func phpEmpty(v string) bool { return v == "" || v == "0" }
 
 // phpInt mirrors PHP's (int) cast for scalar strings well enough for sizes and
-// chunk indexes.
+// chunk indexes, clamping on overflow instead of wrapping.
 func phpInt(s string) int64 {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return 0
 	}
-	neg := false
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f >= float64(math.MaxInt64) {
+			return math.MaxInt64
+		}
+		if f <= float64(math.MinInt64) {
+			return math.MinInt64
+		}
+		return int64(f)
+	}
 	i := 0
 	if s[0] == '+' || s[0] == '-' {
-		neg = s[0] == '-'
 		i = 1
 	}
-	var n int64
-	digits := 0
+	start := i
 	for ; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
-		n = n*10 + int64(s[i]-'0')
-		digits++
 	}
-	if digits == 0 {
+	if i == start {
 		return 0
 	}
-	if neg {
-		return -n
+	if n, err := strconv.ParseInt(s[:i], 10, 64); err == nil {
+		return n
 	}
-	return n
+	if s[0] == '-' {
+		return math.MinInt64
+	}
+	return math.MaxInt64
 }

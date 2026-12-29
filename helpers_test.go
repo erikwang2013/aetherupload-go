@@ -167,3 +167,24 @@ func md5Hex(data []byte) string {
 	sum := md5.Sum(data)
 	return hex.EncodeToString(sum[:])
 }
+
+// SetHashField seeds a hash field (test helper for the legacy layout).
+func (m *MemoryRedis) SetHashField(key, field, value string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.hashes[key] == nil {
+		m.hashes[key] = make(map[string]string)
+	}
+	m.hashes[key][field] = value
+}
+
+// TTL returns the configured TTL of a string key (test helper).
+func (m *MemoryRedis) TTL(key string) (int, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.liveEntry(key)
+	if !ok {
+		return 0, false
+	}
+	return e.ttl, true
+}

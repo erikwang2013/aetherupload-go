@@ -2,6 +2,7 @@ package aetherupload
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -20,10 +21,12 @@ import (
 )
 
 const (
-	s3PartSize       int64 = 64 * 1024 * 1024
-	s3PresignTTL           = 300
-	s3MaxAttempts          = 3
-	s3RetryBaseSleep       = 200 * time.Millisecond
+	s3PartSize        int64 = 64 * 1024 * 1024
+	s3PresignTTL            = 300
+	s3MaxAttempts           = 3
+	s3RetryBaseSleep        = 200 * time.Millisecond
+	s3ControlTimeout        = 2 * time.Minute
+	s3BodyReadTimeout       = 60 * time.Second
 )
 
 var (
@@ -33,14 +36,16 @@ var (
 	s3AccessRe   = regexp.MustCompile(`<AWSAccessKeyId>[^<]*</AWSAccessKeyId>`)
 )
 
-// S3Client is a minimal S3 client: SigV4 signing, PUT / multipart / HEAD /
+// s3Client is a minimal S3 client: SigV4 signing, PUT / multipart / HEAD /
 // DELETE / presigned GET, with retries on transport errors, 5xx and 429.
-type S3Client struct {
-	cfg       S3Config
-	pathStyle bool
-	hc        *http.Client
-	sleep     func(time.Duration)
-	now       func() time.Time
+type s3Client struct {
+	cfg             S3Config
+	pathStyle       bool
+	hc              *http.Client
+	sleep           func(time.Duration)
+	now             func() time.Time
+	controlTimeout  time.Duration
+	bodyReadTimeout time.Duration
 }
 
 type s3Response struct {
@@ -49,19 +54,26 @@ type s3Response struct {
 	body    string
 }
 
-// s3SharedHTTPClient reuses one connection pool across storage() calls.
-var s3SharedHTTPClient = &http.Client{
-	Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ResponseHeaderTimeout: 60 * time.Second,
-	},
-}
+// s3SharedHTTPClient reuses one connection pool across storage() calls. It is
+// cloned from http.DefaultTransport so idle, TLS handshake and expect
+// timeouts keep sane defaults instead of zero values.
+var s3SharedHTTPClient = func() *http.Client {
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	}
+	transport.DialContext = (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.ResponseHeaderTimeout = 60 * time.Second
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.TLSHandshakeTimeout = 10 * time.Second
+	transport.ExpectContinueTimeout = time.Second
+	return &http.Client{Transport: transport}
+}()
 
-func newS3Client(cfg S3Config, hc *http.Client) (*S3Client, error) {
+func newS3Client(cfg S3Config, hc *http.Client) (*s3Client, error) {
 	for _, req := range []struct{ name, value string }{
 		{"region", cfg.Region},
 		{"bucket", cfg.Bucket},
@@ -78,17 +90,19 @@ func newS3Client(cfg S3Config, hc *http.Client) (*S3Client, error) {
 	if hc == nil {
 		hc = s3SharedHTTPClient
 	}
-	return &S3Client{
-		cfg:       cfg,
-		pathStyle: cfg.PathStyle == nil || *cfg.PathStyle,
-		hc:        hc,
-		sleep:     time.Sleep,
-		now:       time.Now,
+	return &s3Client{
+		cfg:             cfg,
+		pathStyle:       cfg.PathStyle == nil || *cfg.PathStyle,
+		hc:              hc,
+		sleep:           time.Sleep,
+		now:             time.Now,
+		controlTimeout:  s3ControlTimeout,
+		bodyReadTimeout: s3BodyReadTimeout,
 	}, nil
 }
 
 // Key builds the object key: {prefix}{group_dir}/{subdir}/{name}.
-func (c *S3Client) Key(groupDir, groupSubDir, name string) string {
+func (c *s3Client) Key(groupDir, groupSubDir, name string) string {
 	prefix := c.cfg.Prefix
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
@@ -96,7 +110,7 @@ func (c *S3Client) Key(groupDir, groupSubDir, name string) string {
 	return prefix + groupDir + "/" + groupSubDir + "/" + name
 }
 
-func (c *S3Client) objectURL(key string) (scheme, host, path string) {
+func (c *s3Client) objectURL(key string) (scheme, host, path string) {
 	if c.cfg.Endpoint == "" {
 		if c.pathStyle {
 			return "https", "s3." + c.cfg.Region + ".amazonaws.com", "/" + c.cfg.Bucket + "/" + key
@@ -127,7 +141,7 @@ func (c *S3Client) objectURL(key string) (scheme, host, path string) {
 }
 
 // Put uploads a local file with a single PUT.
-func (c *S3Client) Put(key, localPath, contentType string) error {
+func (c *s3Client) Put(key, localPath, contentType string) error {
 	size, err := fileSize(localPath)
 	if err != nil {
 		return err
@@ -143,7 +157,7 @@ func (c *S3Client) Put(key, localPath, contentType string) error {
 }
 
 // Head returns true for 200 and false for 404; other statuses are errors.
-func (c *S3Client) Head(key string) (bool, error) {
+func (c *s3Client) Head(key string) (bool, error) {
 	resp, err := c.call("HEAD", key, "", nil, nil, "", 0, 0)
 	if err != nil {
 		return false, err
@@ -159,7 +173,7 @@ func (c *S3Client) Head(key string) (bool, error) {
 }
 
 // Delete removes an object (missing is treated as success).
-func (c *S3Client) Delete(key string) error {
+func (c *s3Client) Delete(key string) error {
 	resp, err := c.call("DELETE", key, "", nil, nil, "", 0, 0)
 	if err != nil {
 		return err
@@ -173,7 +187,7 @@ func (c *S3Client) Delete(key string) error {
 }
 
 // Presign returns a presigned GET URL valid for s3PresignTTL seconds.
-func (c *S3Client) Presign(key string, responseParams map[string]string) string {
+func (c *s3Client) Presign(key string, responseParams map[string]string) string {
 	scheme, host, path := c.objectURL(key)
 	names := make([]string, 0, len(responseParams))
 	for name := range responseParams {
@@ -194,7 +208,7 @@ func (c *S3Client) Presign(key string, responseParams map[string]string) string 
 }
 
 // UploadMultipartOrPut picks multipart when the file exceeds the threshold.
-func (c *S3Client) UploadMultipartOrPut(key, localPath, contentType string) error {
+func (c *s3Client) UploadMultipartOrPut(key, localPath, contentType string) error {
 	size, err := fileSize(localPath)
 	if err != nil {
 		return err
@@ -206,7 +220,7 @@ func (c *S3Client) UploadMultipartOrPut(key, localPath, contentType string) erro
 }
 
 // Multipart uploads a file in 64MB parts.
-func (c *S3Client) Multipart(key, localPath, contentType string) error {
+func (c *s3Client) Multipart(key, localPath, contentType string) error {
 	initResp, err := c.call("POST", key, "uploads=", map[string]string{"Content-Type": contentType}, nil, "", 0, 0)
 	if err != nil {
 		return err
@@ -275,11 +289,11 @@ func (c *S3Client) Multipart(key, localPath, contentType string) error {
 	return c.fail("CompleteMultipartUpload", key, complete)
 }
 
-func (c *S3Client) abort(key, uploadID string) {
+func (c *s3Client) abort(key, uploadID string) {
 	_, _ = c.call("DELETE", key, "uploadId="+awsEncode(uploadID, true), nil, nil, "", 0, 0)
 }
 
-func (c *S3Client) call(method, key, query string, headers map[string]string, body []byte, bodyFile string, bodyOffset, bodySize int64) (s3Response, error) {
+func (c *s3Client) call(method, key, query string, headers map[string]string, body []byte, bodyFile string, bodyOffset, bodySize int64) (s3Response, error) {
 	scheme, host, path := c.objectURL(key)
 
 	payloadHash, err := c.payloadHash(body, bodyFile, bodyOffset, bodySize)
@@ -319,8 +333,19 @@ func (c *S3Client) call(method, key, query string, headers map[string]string, bo
 			contentLength = int64(len(body))
 		}
 
-		req, reqErr := http.NewRequest(method, rawURL, reader)
+		ctx := context.Background()
+		var cancel context.CancelFunc
+		if bodyFile == "" {
+			// Control-plane calls (HEAD/DELETE/init/complete) are small and
+			// bounded end to end; large file PUTs are bounded by the body-read
+			// timer below instead of a total duration.
+			ctx, cancel = context.WithTimeout(ctx, c.controlTimeout)
+		} else {
+			ctx, cancel = context.WithCancel(ctx)
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, method, rawURL, reader)
 		if reqErr != nil {
+			cancel()
 			if file != nil {
 				file.Close()
 			}
@@ -341,9 +366,14 @@ func (c *S3Client) call(method, key, query string, headers map[string]string, bo
 		var respBody []byte
 		var readErr error
 		if doErr == nil {
+			bodyTimer := time.AfterFunc(c.bodyReadTimeout, cancel)
 			respBody, readErr = io.ReadAll(httpResp.Body)
+			bodyTimer.Stop()
+			httpResp.Body.Close()
+		} else if httpResp != nil {
 			httpResp.Body.Close()
 		}
+		cancel()
 		if file != nil {
 			file.Close()
 		}
@@ -373,7 +403,7 @@ func (c *S3Client) call(method, key, query string, headers map[string]string, bo
 	}
 }
 
-func (c *S3Client) payloadHash(body []byte, bodyFile string, bodyOffset, bodySize int64) (string, error) {
+func (c *s3Client) payloadHash(body []byte, bodyFile string, bodyOffset, bodySize int64) (string, error) {
 	if c.cfg.PayloadSigning == "unsigned" {
 		return "UNSIGNED-PAYLOAD", nil
 	}
@@ -402,7 +432,7 @@ func (c *S3Client) payloadHash(body []byte, bodyFile string, bodyOffset, bodySiz
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (c *S3Client) fail(op, key string, resp s3Response) error {
+func (c *s3Client) fail(op, key string, resp s3Response) error {
 	body := resp.body
 	if len(c.cfg.AccessKey) >= 8 {
 		body = strings.ReplaceAll(body, c.cfg.AccessKey, "***")
@@ -436,50 +466,4 @@ func fileSize(path string) (int64, error) {
 		return 0, err
 	}
 	return fi.Size(), nil
-}
-
-// S3Storage adapts S3Client to the Storage interface.
-type S3Storage struct {
-	client *S3Client
-}
-
-func newS3Storage(cfg S3Config) (*S3Storage, error) {
-	c, err := newS3Client(cfg, nil)
-	if err != nil {
-		return nil, err
-	}
-	return &S3Storage{client: c}, nil
-}
-
-func (s *S3Storage) Publish(localPath, groupDir, groupSubDir, name string) error {
-	key := s.client.Key(groupDir, groupSubDir, name)
-	exists, err := s.client.Head(key)
-	if err != nil {
-		return fmt.Errorf("%w: %v", errRenameResourceFail, err)
-	}
-	if !exists {
-		contentType, _ := detectMimeFile(localPath)
-		if contentType == "" || contentType == "application/x-empty" {
-			contentType = "application/octet-stream"
-		}
-		if err := s.client.UploadMultipartOrPut(key, localPath, contentType); err != nil {
-			return fmt.Errorf("%w: %v", errRenameResourceFail, err)
-		}
-	}
-	if err := os.Remove(localPath); err != nil {
-		return errDeleteResourceFail
-	}
-	return nil
-}
-
-func (s *S3Storage) Exists(groupDir, groupSubDir, name string) (bool, error) {
-	return s.client.Head(s.client.Key(groupDir, groupSubDir, name))
-}
-
-func (s *S3Storage) Delete(groupDir, groupSubDir, name string) error {
-	return s.client.Delete(s.client.Key(groupDir, groupSubDir, name))
-}
-
-func (s *S3Storage) URL(groupDir, groupSubDir, name string, responseParams map[string]string) (string, bool) {
-	return s.client.Presign(s.client.Key(groupDir, groupSubDir, name), responseParams), true
 }

@@ -65,19 +65,35 @@ func RedisSavedPathDelete(r Redis, key string) error {
 	return r.HDel(LegacyRedisHashKey, key)
 }
 
+const redisDeleteBatchSize = 500
+
 // RedisSavedPathDeleteAll clears the legacy hash and every prefixed record.
+// Clients implementing RedisScanner use SCAN + batched DEL so Redis is not
+// blocked by KEYS or a single huge DEL; others fall back to Keys().
 func RedisSavedPathDeleteAll(r Redis) error {
 	if err := r.Del(LegacyRedisHashKey); err != nil {
 		return err
+	}
+	deleteBatch := func(keys []string) error {
+		for start := 0; start < len(keys); start += redisDeleteBatchSize {
+			end := start + redisDeleteBatchSize
+			if end > len(keys) {
+				end = len(keys)
+			}
+			if err := r.Del(keys[start:end]...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if scanner, ok := r.(RedisScanner); ok {
+		return scanner.ScanEach(RedisKeyPrefix+"*", redisDeleteBatchSize, deleteBatch)
 	}
 	keys, err := r.Keys(RedisKeyPrefix + "*")
 	if err != nil {
 		return err
 	}
-	if len(keys) > 0 {
-		return r.Del(keys...)
-	}
-	return nil
+	return deleteBatch(keys)
 }
 
 func (s *Service) redisTTL() int {

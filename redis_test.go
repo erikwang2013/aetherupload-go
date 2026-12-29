@@ -191,37 +191,39 @@ func TestRedisClientRESP(t *testing.T) {
 			go func(c net.Conn) {
 				defer c.Close()
 				r := bufio.NewReader(c)
-				args, err := readRESP(r)
-				if err != nil {
-					return
-				}
-				var parts []string
-				if arr, ok := args.([]any); ok {
-					for _, a := range arr {
-						parts = append(parts, fmt.Sprint(a))
+				for {
+					args, err := readRESP(r)
+					if err != nil {
+						return
 					}
-				}
-				cmd := strings.Join(parts, " ")
-				commands <- cmd
-				switch {
-				case strings.HasPrefix(cmd, "SETEX "):
-					_, _ = c.Write([]byte("+OK\r\n"))
-				case strings.HasPrefix(cmd, "GET nil"):
-					_, _ = c.Write([]byte("$-1\r\n"))
-				case strings.HasPrefix(cmd, "GET "):
-					_, _ = c.Write([]byte("$11\r\nfile_path.x\r\n"))
-				case strings.HasPrefix(cmd, "EXISTS "):
-					_, _ = c.Write([]byte(":1\r\n"))
-				case strings.HasPrefix(cmd, "KEYS "):
-					_, _ = c.Write([]byte("*2\r\n$3\r\nk:1\r\n$3\r\nk:2\r\n"))
-				case strings.HasPrefix(cmd, "HGET "):
-					_, _ = c.Write([]byte("$-1\r\n"))
-				case strings.HasPrefix(cmd, "HEXISTS "):
-					_, _ = c.Write([]byte(":0\r\n"))
-				case strings.HasPrefix(cmd, "DEL "), strings.HasPrefix(cmd, "HDEL "):
-					_, _ = c.Write([]byte(":1\r\n"))
-				default:
-					_, _ = c.Write([]byte("-ERR unknown\r\n"))
+					var parts []string
+					if arr, ok := args.([]any); ok {
+						for _, a := range arr {
+							parts = append(parts, fmt.Sprint(a))
+						}
+					}
+					cmd := strings.Join(parts, " ")
+					commands <- cmd
+					switch {
+					case strings.HasPrefix(cmd, "SETEX "):
+						_, _ = c.Write([]byte("+OK\r\n"))
+					case strings.HasPrefix(cmd, "GET nil"):
+						_, _ = c.Write([]byte("$-1\r\n"))
+					case strings.HasPrefix(cmd, "GET "):
+						_, _ = c.Write([]byte("$11\r\nfile_path.x\r\n"))
+					case strings.HasPrefix(cmd, "EXISTS "):
+						_, _ = c.Write([]byte(":1\r\n"))
+					case strings.HasPrefix(cmd, "KEYS "):
+						_, _ = c.Write([]byte("*2\r\n$3\r\nk:1\r\n$3\r\nk:2\r\n"))
+					case strings.HasPrefix(cmd, "HGET "):
+						_, _ = c.Write([]byte("$-1\r\n"))
+					case strings.HasPrefix(cmd, "HEXISTS "):
+						_, _ = c.Write([]byte(":0\r\n"))
+					case strings.HasPrefix(cmd, "DEL "), strings.HasPrefix(cmd, "HDEL "):
+						_, _ = c.Write([]byte(":1\r\n"))
+					default:
+						_, _ = c.Write([]byte("-ERR unknown\r\n"))
+					}
 				}
 			}(conn)
 		}

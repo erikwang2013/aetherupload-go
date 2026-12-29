@@ -4,14 +4,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+const tempLockStripes = 64
 
 // Service is the framework-agnostic upload kernel. It holds immutable
 // configuration; per-request group snapshots are local values, so concurrent
 // requests never share mutable state.
 type Service struct {
-	cfg      Config
-	basePath string
+	cfg       Config
+	basePath  string
+	tempLocks [tempLockStripes]sync.Mutex
 }
 
 // New normalizes the configuration (zero values get shipped defaults) and
@@ -27,8 +31,44 @@ func New(cfg Config) *Service {
 	return &Service{cfg: cfg, basePath: base}
 }
 
-// Config returns the normalized configuration.
-func (s *Service) Config() Config { return s.cfg }
+// Config returns a deep copy of the normalized configuration.
+func (s *Service) Config() Config { return cloneConfig(s.cfg) }
+
+func cloneConfig(c Config) Config {
+	c.ForbiddenExtensions = append([]string(nil), c.ForbiddenExtensions...)
+	if c.ExtraMimeTypes != nil {
+		extra := make(map[string]string, len(c.ExtraMimeTypes))
+		for k, v := range c.ExtraMimeTypes {
+			extra[k] = v
+		}
+		c.ExtraMimeTypes = extra
+	}
+	if c.Groups != nil {
+		groups := make(map[string]GroupConfig, len(c.Groups))
+		for name, g := range c.Groups {
+			g.ResourceExtensions = append([]string(nil), g.ResourceExtensions...)
+			groups[name] = g
+		}
+		c.Groups = groups
+	}
+	c.MiddlewarePreprocess = append([]Middleware(nil), c.MiddlewarePreprocess...)
+	c.MiddlewareUploading = append([]Middleware(nil), c.MiddlewareUploading...)
+	c.MiddlewareDisplay = append([]Middleware(nil), c.MiddlewareDisplay...)
+	c.MiddlewareDownload = append([]Middleware(nil), c.MiddlewareDownload...)
+	return c
+}
+
+// lockTemp returns an unlock func for the striped mutex guarding one temp upload.
+func (s *Service) lockTemp(name string) func() {
+	h := uint32(2166136261)
+	for i := 0; i < len(name); i++ {
+		h ^= uint32(name[i])
+		h *= 16777619
+	}
+	mu := &s.tempLocks[h%uint32(len(s.tempLocks))]
+	mu.Lock()
+	return mu.Unlock
+}
 
 // BasePath returns the resolved base directory.
 func (s *Service) BasePath() string { return s.basePath }
