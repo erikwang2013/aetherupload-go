@@ -1,0 +1,38 @@
+{
+  "instant_completion": false,
+  "resource_redis_expire": 604800,
+  "root_dir": "storage/app/aetherupload",
+  "chunk_size": 1000000,
+  "resource_subdir_rule": "month",
+  "forbidden_extensions": ["php", "part", "html", "shtml", "htm", "shtm", "xhtml", "xml", "js", "jsp", "asp", "java", "py", "sh", "bat", "exe", "dll", "cgi", "htaccess", "reg", "aspx", "vbs"],
+  "extra_mime_types": {},
+  "route_preprocess": "/aetherupload/preprocess",
+  "route_uploading": "/aetherupload/uploading",
+  "route_display": "/aetherupload/display",
+  "route_download": "/aetherupload/download",
+  "lax_mode": false,
+  "x_accel_redirect": false,
+  "storage": {
+    "driver": "local",
+    "s3": {
+      "endpoint": "",
+      "region": "us-east-1",
+      "bucket": "",
+      "access_key": "",
+      "secret_key": "",
+      "path_style": true,
+      "prefix": "",
+      "multipart_threshold": 104857600,
+      "payload_signing": "hash"
+    }
+  },
+  "groups": {
+    "file": {
+      "group_dir": "file",
+      "resource_maxsize": 104857600,
+      "resource_extensions": ["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "zip", "rar", "7z", "mp4", "mp3", "wav"],
+      "event_before_upload_complete": false,
+      "event_upload_complete": false
+    }
+  }
+}
