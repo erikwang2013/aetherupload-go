@@ -2,7 +2,7 @@
 
 [中文](README.md) · [English](README.en.md)
 
-**当前版本：v1.0.1**（以 [Releases](https://github.com/erikwang2013/aetherupload-go/releases) 为准）
+**当前版本：v1.0.2**（以 [Releases](https://github.com/erikwang2013/aetherupload-go/releases) 为准）
 
 > Go 语言编写的大文件分块上传库 —— [aetherupload-webman](https://github.com/erikwang2013/aetherupload-webman) 的 Go 移植。
 > 纯标准库实现，零第三方依赖 · Go 1.24
@@ -296,4 +296,12 @@ go test -race ./...
 
 ## 许可
 
-代码遵循仓库根目录 `LICENSE`；视觉资产（项目宠物、图片、图标）遵循 `ASSETS-LICENSE.md`。本项目移植自 `erikwang2013/aetherupload-webman`。
+本项目代码遵循 [MIT License](LICENSE)。本项目移植自 `erikwang2013/aetherupload-webman`。
+
+<!-- assets-license:start -->
+## 视觉资产授权 / Visual Assets License
+
+本项目的项目宠物（「以太兽」）、图片、图标与表情形态（包括 `assets/js/aetherupload-pet.svg` 与 `assets/js/pet-expressions/` 下的 SVG）**不是开源资产**，版权归作者所有。未经作者书面许可，不得复制、修改、再分发、公开传播或用于商业用途；商业使用需取得商业授权，联系 **erik@erik.xyz**。详见 [ASSETS-LICENSE.md](ASSETS-LICENSE.md)。
+
+> 代码部分遵循仓库根目录 `LICENSE`；第三方素材（包括 `aetherupload-all.js` / `aetherupload-core.js` 内打包的第三方脚本）仍遵循其原许可证。
+<!-- assets-license:end -->

@@ -2,7 +2,7 @@
 
 [中文](README.md) · [English](README.en.md)
 
-**Current version: v1.0.1** (authoritative: [Releases](https://github.com/erikwang2013/aetherupload-go/releases))
+**Current version: v1.0.2** (authoritative: [Releases](https://github.com/erikwang2013/aetherupload-go/releases))
 
 > Chunked large-file upload library written in Go — a Go port of [aetherupload-webman](https://github.com/erikwang2013/aetherupload-webman).
 > Standard library only, zero third-party dependencies · Go 1.24
@@ -296,4 +296,12 @@ go test -race ./...
 
 ## License
 
-Code follows the repository root `LICENSE`; visual assets (pet, images, icons) follow `ASSETS-LICENSE.md`. Ported from `erikwang2013/aetherupload-webman`.
+Project code is licensed under the [MIT License](LICENSE). Ported from `erikwang2013/aetherupload-webman`.
+
+<!-- assets-license:start -->
+## Visual Assets License
+
+The project pet ("以太兽" / Aether Beast), images, icons and expression forms (including `assets/js/aetherupload-pet.svg` and the SVGs under `assets/js/pet-expressions/`) are **not open-source assets**; all rights are reserved by the author. No copying, modification, redistribution, public transmission or commercial use is permitted without prior written permission. Commercial licensing: **erik@erik.xyz**. See [ASSETS-LICENSE.md](ASSETS-LICENSE.md).
+
+> Code follows the repository root `LICENSE`; third-party material (including the third-party scripts bundled in `aetherupload-all.js` / `aetherupload-core.js`) remains under its original license.
+<!-- assets-license:end -->
